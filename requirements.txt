@@ -1,0 +1,13 @@
+# SpecCache evaluation dependencies.
+#
+# The runtime itself is SGLang 0.5.4 with this repository's `srt/` overlay --
+# see scripts/install.sh.  Install a CUDA/PyTorch build matching your GPU.
+
+# Metric implementations (identical to QCFuse's harness).
+rouge-score
+
+# The speculative model is loaded through HuggingFace transformers.
+transformers>=4.44
+
+# Unit tests.
+pytest

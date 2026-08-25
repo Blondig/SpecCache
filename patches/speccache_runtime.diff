@@ -1,0 +1,355 @@
+diff -u -r a/srt/entrypoints/engine.py b/srt/entrypoints/engine.py
+--- a/srt/entrypoints/engine.py	2026-08-25 15:51:33.865909263 +0800
++++ b/srt/entrypoints/engine.py	2026-08-25 15:51:33.868241224 +0800
+@@ -196,6 +196,9 @@
+         digest_ratio: Optional[float] = DEFAULT_DIGEST_RATIO,
+         digest_index_method: Optional[str] = "kvzip",
+         critical_layers: Optional[List[int]] = None,
++        # SpecCache: token indices to recompute, chosen outside the runtime
++        # (e.g. by a speculative model).  Used when method="external".
++        recompute_indices: Optional[List[int]] = None,
+         # SSD pipeline parameters
+         ssd_cache_path_chunk: Optional[str] = None,
+         ssd_cache_path_query: Optional[str] = None,
+@@ -246,6 +249,7 @@
+             digest_ratio=digest_ratio,
+             digest_index_method=digest_index_method,
+             critical_layers=critical_layers,
++            recompute_indices=recompute_indices,
+             ssd_cache_path_chunk=ssd_cache_path_chunk,
+             ssd_cache_path_query=ssd_cache_path_query,
+         )
+diff -u -r a/srt/managers/io_struct.py b/srt/managers/io_struct.py
+--- a/srt/managers/io_struct.py	2026-08-25 15:51:33.875801773 +0800
++++ b/srt/managers/io_struct.py	2026-08-25 15:51:33.877683865 +0800
+@@ -191,6 +191,9 @@
+     digest_ratio: Optional[float] = DEFAULT_DIGEST_RATIO
+     digest_index_method: Optional[str] = "kvzip"
+     critical_layers: Optional[List[int]] = None
++    # SpecCache: externally chosen recompute token indices (method="external").
++    # Request-local positions into the separator-stripped token sequence.
++    recompute_indices: Optional[List[int]] = None
+ 
+     # SSD pipeline parameters
+     ssd_cache_path_chunk: Optional[str] = None
+@@ -609,6 +612,7 @@
+             digest_ratio=self.digest_ratio,
+             digest_index_method=self.digest_index_method,
+             critical_layers=self.critical_layers,
++            recompute_indices=self.recompute_indices,
+             # SSD pipeline parameters
+             ssd_cache_path_chunk=self.ssd_cache_path_chunk,
+             ssd_cache_path_query=self.ssd_cache_path_query,
+@@ -694,6 +698,8 @@
+     digest_ratio: Optional[float] = DEFAULT_DIGEST_RATIO
+     digest_index_method: Optional[str] = "kvzip"
+     critical_layers: Optional[List[int]] = None
++    # SpecCache: externally chosen recompute token indices (method="external").
++    recompute_indices: Optional[List[int]] = None
+ 
+     # SSD pipeline parameters
+     ssd_cache_path_chunk: Optional[str] = None
+diff -u -r a/srt/managers/schedule_batch.py b/srt/managers/schedule_batch.py
+--- a/srt/managers/schedule_batch.py	2026-08-25 15:51:33.883821853 +0800
++++ b/srt/managers/schedule_batch.py	2026-08-25 15:51:33.885733995 +0800
+@@ -467,6 +467,7 @@
+         digest_ratio: Optional[float] = DEFAULT_DIGEST_RATIO,
+         digest_index_method: Optional[str] = "kvzip",
+         critical_layers: Optional[List[int]] = None,
++        recompute_indices: Optional[List[int]] = None,
+         # SSD pipeline parameters
+         ssd_cache_path_chunk: Optional[str] = None,
+         ssd_cache_path_query: Optional[str] = None,
+@@ -691,6 +692,7 @@
+         self.digest_ratio = digest_ratio
+         self.digest_index_method = digest_index_method
+         self.critical_layers = critical_layers
++        self.recompute_indices = recompute_indices
+ 
+         # SSD pipeline parameters
+         self.ssd_cache_path_chunk = ssd_cache_path_chunk
+@@ -1460,6 +1462,19 @@
+                 self.blend_info_list.start = reqs[0].start
+                 self.blend_info_list.att_params = _build_att_params()
+ 
++                # SpecCache: externally chosen recompute indices. A single
++                # request passes its list through unchanged; a real batch is
++                # normalized to one list per request.
++                recompute = [
++                    getattr(req, "recompute_indices", None) for req in reqs
++                ]
++                if any(x is not None for x in recompute):
++                    self.blend_info_list.recompute_indices = (
++                        recompute[0]
++                        if len(reqs) == 1
++                        else [list(x or []) for x in recompute]
++                    )
++
+                 # Derive keep_layers_set: layers already loaded before DO_BLEND that should
+                 # be preserved across ratio rounds (not cleared between DO_BLEND rounds).
+                 # Only ATTN mode has preloaded selection layers.
+@@ -1557,7 +1572,13 @@
+                     KVSSDManager.reset_layer_events()
+                     select_mode = self.blend_info_list.select_mode
+                     start_layer = self.blend_info_list.start
+-                    if self.blend_info_list.ratio <= 0 or select_mode == SelectMode.ATTN:
++                    # The selection layer recomputes K/V for every token, so its
++                    # precomputed cache is only needed when the selection signal
++                    # itself is a comparison against it (DEVIATION / CacheBlend).
++                    if self.blend_info_list.ratio <= 0 or select_mode in (
++                        SelectMode.ATTN,
++                        SelectMode.EXTERNAL,
++                    ):
+                         prefetch_from = start_layer + 1
+                     else:
+                         prefetch_from = start_layer
+diff -u -r a/srt/managers/scheduler.py b/srt/managers/scheduler.py
+--- a/srt/managers/scheduler.py	2026-08-25 15:51:33.892199750 +0800
++++ b/srt/managers/scheduler.py	2026-08-25 15:51:33.893885984 +0800
+@@ -1220,6 +1220,7 @@
+                 digest_ratio=recv_req.digest_ratio,
+                 digest_index_method=recv_req.digest_index_method,
+                 critical_layers=recv_req.critical_layers,
++                recompute_indices=recv_req.recompute_indices,
+                 ssd_cache_path_chunk=recv_req.ssd_cache_path_chunk,
+                 ssd_cache_path_query=recv_req.ssd_cache_path_query,
+             )
+diff -u -r a/srt/managers/tokenizer_manager.py b/srt/managers/tokenizer_manager.py
+--- a/srt/managers/tokenizer_manager.py	2026-08-25 15:51:33.899712771 +0800
++++ b/srt/managers/tokenizer_manager.py	2026-08-25 15:51:33.901448197 +0800
+@@ -800,6 +800,7 @@
+                 digest_ratio=obj.digest_ratio,
+                 digest_index_method=obj.digest_index_method,
+                 critical_layers=obj.critical_layers,
++                recompute_indices=obj.recompute_indices,
+                 ssd_cache_path_chunk=obj.ssd_cache_path_chunk,
+                 ssd_cache_path_query=obj.ssd_cache_path_query,
+             )
+diff -u -r a/srt/utils/cache_blender.py b/srt/utils/cache_blender.py
+--- a/srt/utils/cache_blender.py	2026-08-25 15:51:33.906470042 +0800
++++ b/srt/utils/cache_blender.py	2026-08-25 15:51:33.907632833 +0800
+@@ -348,6 +348,23 @@
+ 
+                 if blend_info.ratio <= 0:
+                     indices, lens = IndiceSelector.select(blend_info)
++                elif blend_info.select_mode == SelectMode.EXTERNAL:
++                    # SpecCache / EPIC: the token set was decided before the
++                    # request was issued, so no in-runtime signal is needed and
++                    # the precomputed KV of this layer is never touched.
++                    indices, lens = IndiceSelector.select(blend_info)
++                elif blend_info.select_mode == SelectMode.DEVIATION:
++                    # CacheBlend: compare the freshly computed K of this layer
++                    # against the precomputed K streamed in from the cache.
++                    if KVSSDManager.is_online():
++                        KVSSDManager.wait_layer_ready(layer_id)
++                        with hack_pool_lock:
++                            old_k_layer, _ = HackBlendKVPool.get_kv(layer_id)
++                    else:
++                        old_k_layer, _ = HackBlendKVPool.get_kv(layer_id)
++                    indices, lens = IndiceSelector.select(
++                        blend_info, new_k=k, old_k_layer=old_k_layer
++                    )
+                 elif blend_info.select_mode == SelectMode.ATTN:
+                     if KVSSDManager.is_online():
+                         KVSSDManager.wait_task_b()
+diff -u -r a/srt/utils/cache_blender_info.py b/srt/utils/cache_blender_info.py
+--- a/srt/utils/cache_blender_info.py	2026-08-25 15:51:33.911471182 +0800
++++ b/srt/utils/cache_blender_info.py	2026-08-25 15:51:33.912642721 +0800
+@@ -32,7 +32,14 @@
+ class SelectMode(Enum):
+     """Selection Strategy for Cache Blending"""
+ 
+-    ATTN = "attn"  # Attention based
++    ATTN = "attn"  # Attention based (QCFuse)
++    # SpecCache: the recompute token set is chosen outside the runtime -- by a
++    # lightweight speculative model -- and handed in as `recompute_indices`.
++    # Also used for static policies (EPIC) that need no in-runtime signal.
++    EXTERNAL = "external"
++    # CacheBlend: recompute the tokens whose layer-`start` K deviates most from
++    # the precomputed cache.  The signal is available inside the runtime only.
++    DEVIATION = "deviation"
+ 
+ 
+ @dataclass
+@@ -427,6 +434,8 @@
+     digest_ratio: float = DEFAULT_DIGEST_RATIO
+     critical_layers: list = None
+     critical_layers_set: set = None
++    # SpecCache: request-local token indices to recompute (SelectMode.EXTERNAL).
++    recompute_indices: list = None
+     qcompute_end: int = None
+     digest_keep_indices: list = None
+     digest_original_chunk_loc_list: torch.Tensor = None
+diff -u -r a/srt/utils/indice_select.py b/srt/utils/indice_select.py
+--- a/srt/utils/indice_select.py	2026-08-25 15:51:33.918080535 +0800
++++ b/srt/utils/indice_select.py	2026-08-25 15:51:33.919518666 +0800
+@@ -63,6 +63,34 @@
+     return min(length, max(1, int(length * ratio)))
+ 
+ 
++def _normalize_external_indices(info: BatchBlendInfo, num_reqs: int) -> List[List[int]]:
++    """Return one list of request-local recompute indices per request.
++
++    Accepts either a flat ``List[int]`` (broadcast to every request, which is
++    what the batch-global request plumbing produces and the only sensible form
++    at batch size 1) or a ``List[List[int]]`` with one entry per request.
++    """
++    raw = getattr(info, "recompute_indices", None)
++    if raw is None:
++        raise ValueError(
++            "SelectMode.EXTERNAL requires `recompute_indices` on the request"
++        )
++    if len(raw) > 0 and isinstance(raw[0], (list, tuple)):
++        per_req = [list(x) for x in raw]
++        if len(per_req) != num_reqs:
++            raise ValueError(
++                f"recompute_indices has {len(per_req)} entries but the batch has "
++                f"{num_reqs} requests"
++            )
++        return per_req
++    if num_reqs != 1:
++        raise ValueError(
++            "a flat recompute_indices list is ambiguous for a batch of "
++            f"{num_reqs} requests; pass one list per request"
++        )
++    return [list(raw)]
++
++
+ class IndiceSelector:
+     @staticmethod
+     def select(
+@@ -70,9 +98,17 @@
+         old_k: Optional[List[torch.Tensor]] = None,
+         old_q: Optional[List[torch.Tensor]] = None,
+         positions: Optional[torch.Tensor] = None,
++        new_k: Optional[torch.Tensor] = None,
++        old_k_layer: Optional[torch.Tensor] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         if info.ratio <= 0:
+             return IndiceSelector._compute_query_only(info)
++        if info.select_mode == SelectMode.EXTERNAL:
++            return IndiceSelector._compute_external(info)
++        if info.select_mode == SelectMode.DEVIATION:
++            if new_k is None or old_k_layer is None:
++                raise ValueError("DEVIATION mode requires new_k and old_k_layer")
++            return IndiceSelector._compute_deviation(info, new_k, old_k_layer)
+         if info.select_mode != SelectMode.ATTN:
+             raise ValueError(f"Unsupported select mode for release: {info.select_mode}")
+         if old_k is None or old_q is None:
+@@ -80,6 +116,116 @@
+         return IndiceSelector._compute_layer_fusion(info, old_k, old_q, positions)
+ 
+     @staticmethod
++    def _compute_external(info: BatchBlendInfo) -> Tuple[torch.Tensor, torch.Tensor]:
++        """SpecCache / EPIC: honour a token set chosen outside the runtime.
++
++        The caller supplies request-local indices.  They are clipped to the
++        retrieved-document region -- the leading system chunk is a true prefix
++        whose KV is already exact, and the trailing user query is always
++        recomputed in full -- then de-duplicated and sorted.  The query indices
++        are appended last so that each request's final selected token is its
++        last query token, which `LogitsProcessor` relies on to locate the row
++        that produces the first generated token.
++        """
++        chunk_loc = info.chunk_loc_list
++        device = chunk_loc.device
++
++        num_reqs, req_boundaries = _compute_request_boundaries(info)
++        per_req = _normalize_external_indices(info, num_reqs)
++
++        final_indices_list: List[torch.Tensor] = []
++        req_lens_list: List[int] = []
++
++        for req_idx in range(num_reqs):
++            r = _get_request_region(chunk_loc, req_boundaries, req_idx)
++            quest_indices = torch.arange(r.quest_start, r.quest_end, device=device)
++
++            if r.rag_len > 0:
++                doc_start = r.rag_start
++                doc_end = r.quest_start
++                # Request-local -> absolute, keeping only document-region hits.
++                absolute = sorted(
++                    {
++                        int(idx) + r.req_start
++                        for idx in per_req[req_idx]
++                        if doc_start <= int(idx) + r.req_start < doc_end
++                    }
++                )
++                if absolute:
++                    selected_rag = torch.tensor(
++                        absolute, dtype=torch.long, device=device
++                    )
++                    req_selection = torch.cat([selected_rag, quest_indices])
++                else:
++                    req_selection = quest_indices
++            else:
++                req_selection = quest_indices
++
++            final_indices_list.append(req_selection)
++            req_lens_list.append(req_selection.numel())
++
++        return _build_final_output(final_indices_list, req_lens_list, device)
++
++    @staticmethod
++    def _compute_deviation(
++        info: BatchBlendInfo,
++        new_k: torch.Tensor,
++        old_k_layer: torch.Tensor,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """CacheBlend: recompute the tokens with the largest KV deviation.
++
++        At the selection layer the freshly computed K is available for every
++        token, and the precomputed K for the same layer has been streamed in
++        from the cache.  The per-token deviation is the l2 norm of their
++        difference over all KV heads; the top `ratio` fraction of the document
++        region is recomputed.  Both tensors are pre-RoPE, so the comparison is
++        unaffected by positional recovery.
++        """
++        chunk_loc = info.chunk_loc_list
++        device = chunk_loc.device
++        ratio = info.ratio
++
++        num_reqs, req_boundaries = _compute_request_boundaries(info)
++        final_indices_list: List[torch.Tensor] = []
++        req_lens_list: List[int] = []
++
++        if old_k_layer is None or new_k.shape[0] != old_k_layer.shape[0]:
++            raise ValueError(
++                "DEVIATION mode needs the precomputed K of the selection layer "
++                f"with matching length: new_k={tuple(new_k.shape)}, "
++                f"old_k={None if old_k_layer is None else tuple(old_k_layer.shape)}"
++            )
++
++        # [num_tokens] deviation magnitude, computed once for the whole batch.
++        delta = (new_k.to(torch.float32) - old_k_layer.to(torch.float32)).reshape(
++            new_k.shape[0], -1
++        )
++        deviation = torch.linalg.vector_norm(delta, ord=2, dim=-1)
++
++        for req_idx in range(num_reqs):
++            r = _get_request_region(chunk_loc, req_boundaries, req_idx)
++            quest_indices = torch.arange(r.quest_start, r.quest_end, device=device)
++
++            if r.rag_len > 0:
++                region = deviation[r.rag_start : r.quest_start]
++                k_budget = _compute_budget(r.rag_len, ratio)
++                if k_budget > 0:
++                    _, top_idx = torch.topk(
++                        region, k=min(k_budget, int(region.numel()))
++                    )
++                    selected_rag, _ = torch.sort(top_idx + r.rag_start)
++                    req_selection = torch.cat([selected_rag, quest_indices])
++                else:
++                    req_selection = quest_indices
++            else:
++                req_selection = quest_indices
++
++            final_indices_list.append(req_selection)
++            req_lens_list.append(req_selection.numel())
++
++        return _build_final_output(final_indices_list, req_lens_list, device)
++
++    @staticmethod
+     def _compute_query_only(info: BatchBlendInfo) -> Tuple[torch.Tensor, torch.Tensor]:
+         chunk_loc = info.chunk_loc_list
+         device = chunk_loc.device

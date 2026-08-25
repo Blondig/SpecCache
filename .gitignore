@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Evaluation data is shipped as data/eval_data.zip; the extracted copies are not.
+data/*.jsonl
+
+# SSD-backed KV cache pool built by phase 1
+cache/
+
+# Result files from scripts/run_all.sh
+results_*.tsv
+
+# Local model checkpoints
+models/
+
+# Full SGLang+QCFuse runtime copy, kept locally for development only.
+# Only the 8 modified files ship, in srt_overlay/.
+srt/

@@ -1,0 +1,13 @@
+{
+  "description": "sha256 of the QCFuse srt/ files this overlay was built against. install.sh warns if a target file differs, which means the overlay would clobber changes it was not built on top of.",
+  "base_files": {
+    "entrypoints/engine.py": "30633c216a4b12d4f03cb05670c6c5fbb2c5c4affa4f4a7a6b81e8502a0299d9",
+    "managers/io_struct.py": "2ddc047e059611acb432cdd4d7ebce623fdfe3f951b6afa9c4d12495847fe8d7",
+    "managers/schedule_batch.py": "0c48bf94f29a49ce2e82ccefda783cd815917900be5391afc14aaa299b6639f9",
+    "managers/scheduler.py": "665148681c5cecf139b5a5d0d3f4cf070e721fb8e03b4052e97ee20da1772284",
+    "managers/tokenizer_manager.py": "57590d357799c0b2c3d7c0897fc3ceed2f16aa6529a5eef79c2b4308c8990d88",
+    "utils/cache_blender.py": "7274b839056e036b81e650b07385a80d7018f28f9209b17bea2cca1012eeb3ed",
+    "utils/cache_blender_info.py": "fe9c58fda6747b40e67fa47207776ed7dd5f20de7aa63f5b13c9513d5a33ba3a",
+    "utils/indice_select.py": "ffbe2244d97cf033a6d5e2b81a221a1643fa5b04154bd36fcbef15e933f61713"
+  }
+}
