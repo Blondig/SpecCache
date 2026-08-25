@@ -32,7 +32,7 @@ try:  # keep the module importable (and testable) without a built SGLang
 except ImportError:  # pragma: no cover - exercised only outside a real install
     PACKED_KV_FORMAT = "sgblend_kv_packed_v1"
 
-from speccache.baselines import epic_indices
+from speccache.baselines import epic_indices, random_indices
 from speccache.speccache_common import (
     BLEND_SEP,
     DEFAULT_DATA_DIR,
@@ -415,6 +415,28 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
             return None, 0.0, {}
 
         start = time.perf_counter()
+        if self.baseline == "random":
+            spans = tokenize_segments(self.target_tokenizer, sample.segments)
+            indices = random_indices(
+                spans,
+                sample.doc_segment_range,
+                self.spec_config.recompute_ratio,
+                seed=sample.idx,
+            )
+            elapsed = time.perf_counter() - start
+            lo, hi = segment_token_range(spans, sample.doc_segment_range)
+            return (
+                indices,
+                elapsed,
+                {
+                    "realized_ratio": len(indices) / max(1, hi - lo),
+                    "tokenize_time": elapsed,
+                    "score_time": 0.0,
+                    "align_time": 0.0,
+                    "selected": len(indices),
+                },
+            )
+
         if self.baseline == "epic":
             # EPIC needs no model and no alignment: its whole cost is finding
             # the chunk boundaries, i.e. tokenizing the prompt.

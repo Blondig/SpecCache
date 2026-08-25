@@ -45,12 +45,12 @@ CACHEBLEND_START_LAYER = 1
 
 # Baselines that consume a precomputed chunk KV cache (everything but full
 # recomputation).
-REUSE_BASELINES = ("fullreuse", "cacheblend", "epic", "speccache")
+REUSE_BASELINES = ("fullreuse", "cacheblend", "epic", "random", "speccache")
 SUPPORTED_BASELINES = ("fullcomp",) + REUSE_BASELINES
 
 # Baselines whose recompute set is decided outside the runtime and passed in as
 # `recompute_indices`.
-EXTERNAL_INDEX_BASELINES = ("epic", "speccache")
+EXTERNAL_INDEX_BASELINES = ("epic", "random", "speccache")
 
 # (blend_style, start_layer, select_mode) per baseline.
 BASELINE_CONFIG = {
@@ -58,6 +58,7 @@ BASELINE_CONFIG = {
     "fullreuse": ("KVCOMPUTE", 0, "external"),
     "cacheblend": ("KVCOMPUTE", CACHEBLEND_START_LAYER, "deviation"),
     "epic": ("KVCOMPUTE", 0, "external"),
+    "random": ("KVCOMPUTE", 0, "external"),
     "speccache": ("KVCOMPUTE", 0, "external"),
 }
 
