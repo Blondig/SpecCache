@@ -447,3 +447,100 @@ def test_token_alignment_mismatch_is_rejected(tmp_path):
     with pytest.raises(RuntimeError, match="token index space mismatch"):
         engine.verify_token_alignment(_sample(str(tmp_path)), expected + 3)
     engine.verify_token_alignment(_sample(str(tmp_path)), expected)  # matching is fine
+
+
+# --- per-sample logging (QCFuse-compatible) --------------------------------
+
+
+def _log_engine(baseline="speccache"):
+    from speccache.sglang_speccache_ssd import SpecCachePipelineEngine
+
+    engine = SpecCachePipelineEngine.__new__(SpecCachePipelineEngine)
+    engine.model_name = "qwen3-8b"
+    engine.spec_config = SpecCacheConfig()
+    engine.log_samples = True
+    engine.set_baseline(baseline)
+    return engine
+
+
+def _log_sample():
+    from speccache.sglang_speccache_ssd import SpecSample
+
+    return SpecSample(idx=7, answers=["Asian Man Records"], segments=SEGMENTS)
+
+
+def test_sample_record_matches_qcfuse_field_names(capsys):
+    """A script parsing QCFuse's per-sample lines must parse ours unchanged."""
+    import json
+
+    engine = _log_engine()
+    bucket = {"ttft": [], "metric": []}
+    engine._append_result(
+        bucket,
+        {"text": "Asian Man Records", "ttft": 0.25},
+        _log_sample(),
+        "hotpotqa",
+    )
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("SAMPLE_RESULT\t")
+
+    record = json.loads(line.split("\t", 1)[1])
+    # Exactly the keys QCFuse's logging emits.
+    for key in (
+        "sample_idx", "model", "dataset", "baseline",
+        "metric", "score", "ttft_seconds", "prediction", "answers",
+    ):
+        assert key in record, key
+    assert record["sample_idx"] == 7
+    assert record["dataset"] == "hotpotqa"
+    assert record["baseline"] == "speccache"
+    assert record["metric"] == "F1"
+    assert record["ttft_seconds"] == 0.25
+    assert record["answers"] == ["Asian Man Records"]
+    assert record["score"] > 0
+
+
+def test_sample_record_carries_speccache_extras(capsys):
+    import json
+
+    engine = _log_engine()
+    engine._append_result(
+        {"ttft": [], "metric": []},
+        {"text": "x", "ttft": 0.1},
+        _log_sample(),
+        "hotpotqa",
+        extra={"realized_ratio": 0.152, "num_recompute_tokens": 431},
+    )
+    record = json.loads(capsys.readouterr().out.strip().split("\t", 1)[1])
+    assert record["realized_ratio"] == 0.152
+    assert record["num_recompute_tokens"] == 431
+
+
+def test_sample_logging_is_off_by_default(capsys):
+    engine = _log_engine()
+    engine.log_samples = False
+    engine._append_result(
+        {"ttft": [], "metric": []},
+        {"text": "x", "ttft": 0.1},
+        _log_sample(),
+        "hotpotqa",
+    )
+    assert capsys.readouterr().out == ""
+
+
+def test_sample_record_survives_non_ascii(capsys):
+    import json
+
+    from speccache.sglang_speccache_ssd import SpecSample
+
+    engine = _log_engine()
+    sample = SpecSample(idx=0, answers=["北京"], segments=SEGMENTS)
+    engine._append_result(
+        {"ttft": [], "metric": []},
+        {"text": "北京", "ttft": 0.1},
+        sample,
+        "hotpotqa",
+    )
+    record = json.loads(capsys.readouterr().out.strip().split("\t", 1)[1])
+    assert record["answers"] == ["北京"]
+    assert record["prediction"] == "北京"

@@ -12,11 +12,20 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+# Allow both `python speccache/sglang_speccache_ssd.py` and
+# `python -m speccache.sglang_speccache_ssd`: running the file directly puts
+# speccache/ on sys.path rather than the repository root, so the package's own
+# absolute imports below would not resolve.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 try:  # keep the module importable (and testable) without a built SGLang
     from sglang.srt.utils.kv_ssd_manager import PACKED_KV_FORMAT
@@ -114,8 +123,10 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
         epic_tokens: int = EPIC_TOKENS_PER_CHUNK,
         mem_fraction_static: float = ENGINE_MEM_FRACTION_STATIC,
         spec_device: str = "cuda",
+        log_samples: bool = False,
     ):
         self.cache_dir = cache_dir
+        self.log_samples = log_samples
         self.spec_model_path = spec_model_path
         self.spec_config = spec_config or SpecCacheConfig()
         self.epic_tokens = int(epic_tokens)
@@ -535,7 +546,23 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
                 self.verify_token_alignment(sample, result.get("prompt_tokens"))
                 needs_alignment_check = False
 
-            self._append_result(result_bucket, result, sample, dataset_name)
+            self._append_result(
+                result_bucket,
+                result,
+                sample,
+                dataset_name,
+                extra={
+                    "select_seconds": select_time,
+                    "tokenize_seconds": stats.get("tokenize_time", 0.0),
+                    "score_seconds": stats.get("score_time", 0.0),
+                    "align_seconds": stats.get("align_time", 0.0),
+                    "realized_ratio": stats.get("realized_ratio"),
+                    "num_recompute_tokens": (
+                        len(indices) if indices is not None else None
+                    ),
+                    "prompt_tokens": result.get("prompt_tokens"),
+                },
+            )
             diagnostics["select_time"].append(select_time)
             diagnostics["score_time"].append(stats.get("score_time", 0.0))
             diagnostics["align_time"].append(stats.get("align_time", 0.0))
@@ -603,12 +630,51 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
         log(f"[speccache] token alignment verified: {expected} prompt tokens")
 
     def _append_result(
-        self, bucket: dict, result: dict, sample: SpecSample, dataset_name: str
+        self,
+        bucket: dict,
+        result: dict,
+        sample: SpecSample,
+        dataset_name: str,
+        extra: Optional[dict] = None,
     ) -> float:
         score = evaluate_sample(result["text"], sample.answers, dataset_name)
         bucket["ttft"].append(result["ttft"])
         bucket["metric"].append(score)
+        if self.log_samples:
+            self._emit_sample_record(sample, dataset_name, score, result, extra)
         return score
+
+    def _emit_sample_record(
+        self,
+        sample: SpecSample,
+        dataset_name: str,
+        score: float,
+        result: dict,
+        extra: Optional[dict] = None,
+    ) -> None:
+        """One JSON line per sample, for offline analysis.
+
+        The leading nine fields match QCFuse's per-sample logging exactly, so a
+        script that parses one system's output parses the other's unchanged.
+        SpecCache-specific fields are appended after them.
+        """
+        record = {
+            "sample_idx": sample.idx,
+            "model": self.model_name,
+            "dataset": dataset_name,
+            "baseline": self.baseline,
+            "metric": get_metric_name(dataset_name),
+            "score": score,
+            "ttft_seconds": result["ttft"],
+            "prediction": result["text"],
+            "answers": sample.answers,
+        }
+        if extra:
+            record.update(extra)
+        print(
+            "SAMPLE_RESULT\t" + json.dumps(record, ensure_ascii=False),
+            flush=True,
+        )
 
     def shutdown(self):
         if self._scorer is not None:
@@ -738,6 +804,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "contention between the two models.",
     )
     parser.add_argument(
+        "--log_samples",
+        action="store_true",
+        help="Emit one 'SAMPLE_RESULT\\t{json}' line per sample on stdout, in "
+        "QCFuse's per-sample logging format.",
+    )
+    parser.add_argument(
         "--offline_only",
         action="store_true",
         help="Build the KV cache pool and exit without evaluating",
@@ -791,6 +863,7 @@ def main():
         epic_tokens=args.epic_tokens,
         mem_fraction_static=args.mem_fraction_static,
         spec_device=args.spec_device,
+        log_samples=args.log_samples,
     ) as engine:
         engine.warmup(num_warmup=3)
 
