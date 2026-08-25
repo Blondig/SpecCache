@@ -544,3 +544,82 @@ def test_sample_record_survives_non_ascii(capsys):
     record = json.loads(capsys.readouterr().out.strip().split("\t", 1)[1])
     assert record["answers"] == ["北京"]
     assert record["prediction"] == "北京"
+
+
+# --- --dry_run -------------------------------------------------------------
+
+
+def _dry_engine(monkeypatch, baseline="speccache"):
+    import torch
+
+    from speccache.sglang_speccache_ssd import SpecCachePipelineEngine
+
+    engine = SpecCachePipelineEngine.__new__(SpecCachePipelineEngine)
+    engine.model_name = "qwen3-8b"
+    engine.model_path = "/models/Qwen3-8B"
+    engine.context_length = 16000
+    engine.cache_dir = "cache/x"
+    engine.epic_tokens = 4
+    engine.spec_device = "cpu"
+    engine.log_samples = False
+    engine.llm = None
+    engine._model_config = None
+    engine._selector = None
+    engine.spec_config = SpecCacheConfig(recompute_ratio=0.2)
+    engine.set_baseline(baseline)
+
+    spec_tok = FixedWidthFastTokenizer(width=4)
+    target_tok = FixedWidthFastTokenizer(width=4, vocab_base=9000)
+    target_tok.decode = lambda ids, **kw: "tok"
+    engine._target_tokenizer = target_tok
+    engine._spec_tokenizer = spec_tok
+
+    class _Scorer:
+        def score(self, ids):
+            torch.manual_seed(0)
+            return torch.rand(int(ids.numel()))
+
+    engine._scorer = _Scorer()
+    return engine
+
+
+def _fake_dataset():
+    return [
+        {
+            "input": "who founded it?",
+            "context": ["passage one text " * 20, "passage two text " * 20],
+            "answers": ["someone"],
+        }
+    ]
+
+
+def test_dry_run_reports_and_validates(monkeypatch, capsys):
+    from speccache.sglang_speccache_ssd import run_dry
+
+    engine = _dry_engine(monkeypatch)
+    run_dry(engine, _fake_dataset(), "hotpotqa")
+
+    err = capsys.readouterr().err
+    assert "DRY RUN" in err
+    assert "chunks" in err and "target tokens" in err
+    assert "document region" in err
+    assert "realized ratio" in err
+    assert "DRY RUN OK" in err
+
+
+def test_dry_run_needs_no_engine(monkeypatch):
+    """The whole point: no sgl.Engine is constructed."""
+    from speccache.sglang_speccache_ssd import run_dry
+
+    engine = _dry_engine(monkeypatch)
+    assert engine.llm is None
+    run_dry(engine, _fake_dataset(), "hotpotqa")
+    assert engine.llm is None
+
+
+def test_dry_run_handles_runtime_side_baselines(monkeypatch, capsys):
+    from speccache.sglang_speccache_ssd import run_dry
+
+    engine = _dry_engine(monkeypatch, baseline="cacheblend")
+    run_dry(engine, _fake_dataset(), "hotpotqa")
+    assert "decided inside the runtime" in capsys.readouterr().err

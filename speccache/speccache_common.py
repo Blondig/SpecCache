@@ -52,6 +52,7 @@ class SpecCacheEngineBase:
         baseline: str = "speccache",
         mem_fraction_static: float = ENGINE_MEM_FRACTION_STATIC,
         engine: Optional[object] = None,
+        create_engine: bool = True,
     ):
         self.model_name = Path(model_path).name.lower()
         self.model_path = model_path
@@ -60,6 +61,10 @@ class SpecCacheEngineBase:
 
         if engine is not None:
             self.llm = engine
+        elif not create_engine:
+            # --dry_run: everything up to the target prefill, without paying
+            # for a multi-minute model load.
+            self.llm = None
         else:
             # Imported lazily so prompt assembly and token selection stay
             # importable (and unit-testable) without a built SGLang.

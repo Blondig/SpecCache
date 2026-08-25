@@ -124,6 +124,7 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
         mem_fraction_static: float = ENGINE_MEM_FRACTION_STATIC,
         spec_device: str = "cuda",
         log_samples: bool = False,
+        create_engine: bool = True,
     ):
         self.cache_dir = cache_dir
         self.log_samples = log_samples
@@ -153,6 +154,7 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
             model_path,
             baseline=baseline,
             mem_fraction_static=mem_fraction_static,
+            create_engine=create_engine,
         )
 
     # -- speculative model --------------------------------------------------
@@ -707,6 +709,79 @@ def report_diagnostics(result: dict, num_samples: int) -> None:
         )
 
 
+def run_dry(engine, dataset: List[Dict], dataset_name: str) -> None:
+    """Validate everything up to the target prefill, without the target model.
+
+    Loads only the tokenizers and the speculative model, then for each sample
+    assembles the prompt, tokenizes it the way the runtime will, and runs the
+    selection.  This catches the things that actually go wrong first -- bad
+    model paths, prompt layout, chunk boundaries, tokenizer drift, an empty or
+    oversized selection -- in seconds instead of after a multi-minute load of
+    the target model.
+    """
+    system_prompt = get_system_prompt(dataset_name)
+    log("")
+    log(f"=== DRY RUN: {dataset_name}, {len(dataset)} sample(s), "
+        f"baseline={engine.baseline} ===")
+
+    for idx, example in enumerate(dataset):
+        sample = engine._prepare_sample(example, dataset_name, idx, system_prompt)
+        target_spans = tokenize_segments(engine.target_tokenizer, sample.segments)
+        doc_lo, doc_hi = segment_token_range(target_spans, sample.doc_segment_range)
+
+        log("")
+        log(f"--- sample {idx} ---")
+        log(f"  chunks           : {len(sample.segments)} "
+            f"(1 system + {len(sample.segments) - 2} docs + 1 query)")
+        log(f"  target tokens    : {len(target_spans)}")
+        log(f"  document region  : [{doc_lo}, {doc_hi})  = {doc_hi - doc_lo} tokens")
+        if len(target_spans) > engine.context_length:
+            log(f"  !! prompt exceeds context_length={engine.context_length}; "
+                "the runtime will reject or truncate it")
+
+        indices, select_time, stats = engine.select_indices(sample)
+        if indices is None:
+            log("  selection        : decided inside the runtime "
+                f"(method={engine.method}); nothing to check here")
+            continue
+
+        if engine.baseline == "speccache":
+            spec_spans = tokenize_segments(engine._spec_tokenizer, sample.segments)
+            ratio = len(spec_spans) / max(1, len(target_spans))
+            log(f"  spec tokens      : {len(spec_spans)}  "
+                f"({ratio:.2f}x the target count)")
+            if not 0.8 <= ratio <= 1.25:
+                log("  !! the two tokenizers differ a lot in granularity; the "
+                    "realized ratio will drift from --ratio unless you pass "
+                    "--align_budget target")
+
+        log(f"  selected         : {len(indices)} tokens")
+        log(f"  realized ratio   : {stats.get('realized_ratio', float('nan')):.4f} "
+            f"(asked for {engine.spec_config.recompute_ratio})")
+        log(f"  selection time   : {select_time * 1000:.1f}ms "
+            f"(tokenize={stats.get('tokenize_time', 0) * 1000:.1f} "
+            f"score={stats.get('score_time', 0) * 1000:.1f} "
+            f"align={stats.get('align_time', 0) * 1000:.1f})")
+
+        if not indices:
+            log("  !! selected nothing -- this degenerates to full reuse")
+        else:
+            if not all(doc_lo <= i < doc_hi for i in indices):
+                raise RuntimeError(
+                    "selection escaped the document region; the runtime would "
+                    "silently drop those indices"
+                )
+            preview = [
+                engine.target_tokenizer.decode([target_spans[i].token_id])
+                for i in indices[:12]
+            ]
+            log(f"  first selected   : {preview!r}")
+
+    log("")
+    log("=== DRY RUN OK: prompts, tokenization and selection all check out ===")
+    log("Re-run without --dry_run to build the KV cache and evaluate.")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="SSD-backed SpecCache runner")
     # --- QCFuse-compatible arguments ---
@@ -804,6 +879,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "contention between the two models.",
     )
     parser.add_argument(
+        "--dry_run",
+        action="store_true",
+        help="Assemble prompts, tokenize and run selection without loading the "
+        "target model or touching the KV cache. Fast sanity check.",
+    )
+    parser.add_argument(
         "--log_samples",
         action="store_true",
         help="Emit one 'SAMPLE_RESULT\\t{json}' line per sample on stdout, in "
@@ -864,7 +945,12 @@ def main():
         mem_fraction_static=args.mem_fraction_static,
         spec_device=args.spec_device,
         log_samples=args.log_samples,
+        create_engine=not args.dry_run,
     ) as engine:
+        if args.dry_run:
+            run_dry(engine, dataset, dataset_name)
+            return
+
         engine.warmup(num_warmup=3)
 
         built = engine.phase1_offline(dataset, dataset_name)
