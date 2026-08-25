@@ -290,16 +290,28 @@ def complete_spans(
     # Prefix sums make the per-span coverage count O(1).
     cumulative = torch.cumsum(mask.to(torch.int32), dim=0)
 
+    # Vectorized coverage: computing hits per span with .item() would issue one
+    # GPU sync per span, and an 8K-token prompt produces thousands of spans.
+    # This does the whole test in a few kernels and pays exactly one transfer.
+    spans_t = torch.tensor(spans, dtype=torch.long, device=device)
+    starts = spans_t[:, 0]
+    ends = spans_t[:, 1]
+    lengths = ends - starts + 1
+
+    before = torch.where(
+        starts > 0,
+        cumulative[(starts - 1).clamp(min=0)],
+        torch.zeros_like(starts, dtype=cumulative.dtype),
+    )
+    hits = cumulative[ends] - before
+    keep = (lengths > 0) & (hits > 0) & (
+        hits.to(torch.float32) / lengths.to(torch.float32) >= tau_cover
+    )
+
+    kept = spans_t[keep].tolist()  # the single device->host transfer
     added: List[int] = []
-    for u, v in spans:
-        length = v - u + 1
-        if length <= 0:
-            continue
-        hits = int(cumulative[v].item()) - (int(cumulative[u - 1].item()) if u > 0 else 0)
-        if hits == 0:
-            continue
-        if hits / length >= tau_cover:
-            added.extend(range(u, v + 1))
+    for u, v in kept:
+        added.extend(range(u, v + 1))
 
     if not added:
         return selected
@@ -378,6 +390,8 @@ class SelectionResult:
     score_time: float = 0.0
     align_time: float = 0.0
     tokenize_time: float = 0.0
+    # TopK + span segmentation/completion (Eq. 2-6).
+    span_time: float = 0.0
     # Realized recompute ratio over the target document region.
     realized_ratio: float = 0.0
     # Target indices ordered by descending importance, for diagnostics. The
@@ -646,10 +660,12 @@ class SpeculativeTokenSelector:
             )
 
         # -- Sec. 2.2 TopK + Sec. 2.3 span completion -----------------------
+        t_sel = time.perf_counter()
         selected, stage_sizes = select_tokens(
             importance, config=self.config, candidate_region=spec_doc_range
         )
         spec_indices = [int(x) for x in selected.tolist()]
+        span_time = time.perf_counter() - t_sel
 
         # -- Sec. 2.4: cross-tokenizer alignment (Eq. 7) --------------------
         t1 = time.perf_counter()
@@ -700,6 +716,7 @@ class SpeculativeTokenSelector:
             score_time=score_time,
             align_time=align_time,
             tokenize_time=tokenize_time,
+            span_time=span_time,
             realized_ratio=realized,
             top_target_indices=top_target,
             stage_sizes=stage_sizes,

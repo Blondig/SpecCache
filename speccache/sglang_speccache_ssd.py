@@ -447,6 +447,7 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
                 "realized_ratio": result.realized_ratio,
                 "score_time": result.score_time,
                 "align_time": result.align_time,
+                "span_time": result.span_time,
                 "tokenize_time": result.tokenize_time,
                 "selected": len(result.target_indices),
                 "top_target_indices": result.top_target_indices,
@@ -800,6 +801,7 @@ def run_dry(engine, dataset: List[Dict], dataset_name: str) -> None:
         log(f"  selection time   : {select_time * 1000:.1f}ms "
             f"(tokenize={stats.get('tokenize_time', 0) * 1000:.1f} "
             f"score={stats.get('score_time', 0) * 1000:.1f} "
+            f"span={stats.get('span_time', 0) * 1000:.1f} "
             f"align={stats.get('align_time', 0) * 1000:.1f})  [first call]")
         if repeats:
             best_total = min(r[0] for r in repeats)
