@@ -421,6 +421,7 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
                 "align_time": result.align_time,
                 "tokenize_time": result.tokenize_time,
                 "selected": len(result.target_indices),
+                "top_target_indices": result.top_target_indices,
             },
         )
 
@@ -771,11 +772,18 @@ def run_dry(engine, dataset: List[Dict], dataset_name: str) -> None:
                     "selection escaped the document region; the runtime would "
                     "silently drop those indices"
                 )
-            preview = [
-                engine.target_tokenizer.decode([target_spans[i].token_id])
-                for i in indices[:12]
-            ]
-            log(f"  first selected   : {preview!r}")
+            top = stats.get("top_target_indices") or []
+            if top:
+                log("  highest-scoring  : "
+                    + repr([
+                        engine.target_tokenizer.decode([target_spans[i].token_id])
+                        for i in top[:20]
+                    ]))
+            log("  first in prompt  : "
+                + repr([
+                    engine.target_tokenizer.decode([target_spans[i].token_id])
+                    for i in indices[:12]
+                ]))
 
     log("")
     log("=== DRY RUN OK: prompts, tokenization and selection all check out ===")

@@ -380,6 +380,10 @@ class SelectionResult:
     tokenize_time: float = 0.0
     # Realized recompute ratio over the target document region.
     realized_ratio: float = 0.0
+    # Target indices ordered by descending importance, for diagnostics. The
+    # main `target_indices` is position-sorted (the runtime's contract), which
+    # says nothing about what the scorer actually considered important.
+    top_target_indices: List[int] = field(default_factory=list)
     # Per-stage set sizes, for diagnostics.
     stage_sizes: Dict[str, int] = field(default_factory=dict)
 
@@ -669,6 +673,20 @@ class SpeculativeTokenSelector:
         target_indices = [i for i in target_indices if lo <= i < hi]
         align_time = time.perf_counter() - t1
 
+        # Rank the selection by importance so callers can inspect what the
+        # scorer actually preferred, not just where it landed in the prompt.
+        by_importance = sorted(
+            spec_indices, key=lambda i: float(importance[i]), reverse=True
+        )[:40]
+        ranked_images = build_alignment_map(spec_spans, target_spans, by_importance)
+        top_target: List[int] = []
+        seen_top = set()
+        for i in by_importance:
+            for j in ranked_images.get(i, []):
+                if lo <= j < hi and j not in seen_top:
+                    seen_top.add(j)
+                    top_target.append(j)
+
         target_region_len = max(0, hi - lo)
         realized = (
             len(target_indices) / target_region_len if target_region_len > 0 else 0.0
@@ -683,6 +701,7 @@ class SpeculativeTokenSelector:
             align_time=align_time,
             tokenize_time=tokenize_time,
             realized_ratio=realized,
+            top_target_indices=top_target,
             stage_sizes=stage_sizes,
         )
 
