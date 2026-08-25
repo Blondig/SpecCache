@@ -123,10 +123,12 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
         epic_tokens: int = EPIC_TOKENS_PER_CHUNK,
         mem_fraction_static: float = ENGINE_MEM_FRACTION_STATIC,
         spec_device: str = "cuda",
+        spec_attn: str = "auto",
         log_samples: bool = False,
         create_engine: bool = True,
     ):
         self.cache_dir = cache_dir
+        self.spec_attn = spec_attn
         self.log_samples = log_samples
         self.spec_model_path = spec_model_path
         self.spec_config = spec_config or SpecCacheConfig()
@@ -169,13 +171,39 @@ class SpecCachePipelineEngine(SpecCacheEngineBase):
             f"{spec_model_path}"
         )
         cfg = AutoConfig.from_pretrained(spec_model_path, trust_remote_code=True)
-        try:  # transformers >= 4.56 renamed torch_dtype to dtype
-            self._spec_model = AutoModelForCausalLM.from_pretrained(
-                spec_model_path, dtype=torch.bfloat16, trust_remote_code=True
-            )
-        except TypeError:
-            self._spec_model = AutoModelForCausalLM.from_pretrained(
-                spec_model_path, torch_dtype=torch.bfloat16, trust_remote_code=True
+
+        # Attention implementation dominates the scoring cost at ~8K tokens:
+        # eager materializes an n^2 score matrix per layer per head. Try the
+        # fastest available and report what actually loaded.
+        if self.spec_attn == "auto":
+            candidates = ["flash_attention_2", "sdpa", "eager"]
+        else:
+            candidates = [self.spec_attn]
+
+        self._spec_model = None
+        errors = []
+        for impl in candidates:
+            for kw in ("dtype", "torch_dtype"):
+                try:
+                    self._spec_model = AutoModelForCausalLM.from_pretrained(
+                        spec_model_path,
+                        trust_remote_code=True,
+                        attn_implementation=impl,
+                        **{kw: torch.bfloat16},
+                    )
+                    break
+                except TypeError:
+                    continue
+                except Exception as exc:  # impl unavailable on this install
+                    errors.append(f"{impl}: {type(exc).__name__}: {exc}")
+                    break
+            if self._spec_model is not None:
+                log(f"[speccache] speculative attention implementation: {impl}")
+                break
+        if self._spec_model is None:
+            raise RuntimeError(
+                "could not load the speculative model with any attention "
+                "implementation:\n  " + "\n  ".join(errors)
             )
         self._spec_model = self._spec_model.to(self.spec_device)
         self._spec_model.eval()
@@ -741,6 +769,16 @@ def run_dry(engine, dataset: List[Dict], dataset_name: str) -> None:
                 "the runtime will reject or truncate it")
 
         indices, select_time, stats = engine.select_indices(sample)
+
+        # The first forward pays CUDA autotuning, allocator growth and kernel
+        # JIT. Repeat it so warmup cost is not mistaken for scoring cost --
+        # only the steady-state number is what TTFT would actually carry.
+        repeats = []
+        if indices is not None and engine.baseline == "speccache":
+            for _ in range(2):
+                _, again, again_stats = engine.select_indices(sample)
+                repeats.append((again, again_stats.get("score_time", 0.0)))
+
         if indices is None:
             log("  selection        : decided inside the runtime "
                 f"(method={engine.method}); nothing to check here")
@@ -762,7 +800,15 @@ def run_dry(engine, dataset: List[Dict], dataset_name: str) -> None:
         log(f"  selection time   : {select_time * 1000:.1f}ms "
             f"(tokenize={stats.get('tokenize_time', 0) * 1000:.1f} "
             f"score={stats.get('score_time', 0) * 1000:.1f} "
-            f"align={stats.get('align_time', 0) * 1000:.1f})")
+            f"align={stats.get('align_time', 0) * 1000:.1f})  [first call]")
+        if repeats:
+            best_total = min(r[0] for r in repeats)
+            best_score = min(r[1] for r in repeats)
+            log(f"  after warmup     : {best_total * 1000:.1f}ms "
+                f"(score={best_score * 1000:.1f}ms)  <- the number that matters")
+            if select_time > 1.5 * best_total:
+                log(f"  note: {(select_time - best_total) * 1000:.0f}ms of the "
+                    "first call was one-time warmup, not per-request cost")
 
         if not indices:
             log("  !! selected nothing -- this degenerates to full reuse")
@@ -887,6 +933,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "contention between the two models.",
     )
     parser.add_argument(
+        "--spec_attn",
+        choices=("auto", "flash_attention_2", "sdpa", "eager"),
+        default="auto",
+        help="Attention implementation for the speculative model. 'auto' tries "
+        "flash_attention_2, then sdpa, then eager. eager is O(n^2) in memory "
+        "and very slow on ~8K-token prompts.",
+    )
+    parser.add_argument(
         "--dry_run",
         action="store_true",
         help="Assemble prompts, tokenize and run selection without loading the "
@@ -952,6 +1006,7 @@ def main():
         epic_tokens=args.epic_tokens,
         mem_fraction_static=args.mem_fraction_static,
         spec_device=args.spec_device,
+        spec_attn=args.spec_attn,
         log_samples=args.log_samples,
         create_engine=not args.dry_run,
     ) as engine:
