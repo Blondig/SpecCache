@@ -91,6 +91,18 @@ class SpecCacheConfig:
     #       CacheBlend/EPIC under mismatched tokenizers.
     align_budget: str = "spec"
 
+    # Diagnostic: rank by ASCENDING importance instead of descending.
+    #
+    # Eq. (1) assumes large hidden-state norm implies large KV deviation, via
+    # "value vectors are linear projections of hidden states".  Measured on
+    # Qwen3, the highest-norm tokens are overwhelmingly function words -- the
+    # attention-sink / massive-activation pattern -- and recomputing them
+    # scores at or below a random selection.  If the norm correlates with
+    # deviation in the opposite direction, inverting the ranking should recover
+    # the signal.  Flipping it costs one line, so it is worth measuring rather
+    # than assuming.
+    invert_score: bool = False
+
     def __post_init__(self) -> None:
         if not 0.0 < self.deep_layer_fraction <= 1.0:
             raise ValueError(
@@ -658,6 +670,12 @@ class SpeculativeTokenSelector:
                 f"scorer returned {int(importance.numel())} scores for "
                 f"{len(spec_spans)} speculative tokens"
             )
+
+        if self.config.invert_score:
+            # Negating before everything else flips TopK, the span smoothness
+            # signal and the budget ranking together, so the whole pipeline
+            # operates consistently on the inverted preference.
+            importance = -importance
 
         # -- Sec. 2.2 TopK + Sec. 2.3 span completion -----------------------
         t_sel = time.perf_counter()

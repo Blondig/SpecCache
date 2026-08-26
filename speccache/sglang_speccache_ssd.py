@@ -957,6 +957,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "contention between the two models.",
     )
     parser.add_argument(
+        "--start",
+        type=int,
+        default=None,
+        help="Override the selection layer. Layers below it run a full "
+        "cross-chunk prefill, so this is a confound when comparing methods: "
+        "cacheblend needs start=1 to have a recomputed layer to measure "
+        "deviation against, while the external-index baselines default to 0. "
+        "Set it explicitly to compare like with like.",
+    )
+    parser.add_argument(
+        "--invert_score",
+        action="store_true",
+        help="Rank by ascending hidden-state norm instead of descending "
+        "(diagnostic: tests whether the norm correlates with KV deviation in "
+        "the opposite direction).",
+    )
+    parser.add_argument(
         "--spec_attn",
         choices=("auto", "flash_attention_2", "sdpa", "eager"),
         default="auto",
@@ -1019,6 +1036,7 @@ def main():
         budget_mode=args.budget_mode,
         span_budget_scale=args.span_budget_scale,
         align_budget=args.align_budget,
+        invert_score=args.invert_score,
     )
 
     with SpecCachePipelineEngine(
@@ -1034,6 +1052,9 @@ def main():
         log_samples=args.log_samples,
         create_engine=not args.dry_run,
     ) as engine:
+        if args.start is not None:
+            engine.start = int(args.start)
+            log(f"[speccache] selection layer overridden to start={engine.start}")
         if args.dry_run:
             run_dry(engine, dataset, dataset_name)
             return
